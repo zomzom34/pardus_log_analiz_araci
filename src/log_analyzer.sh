@@ -17,6 +17,11 @@ LOG_DOSYASI="${VARSAYILAN_LOG:-/var/log/auth.log}"
 RAPOR_DIZINI="${RAPOR_KLASORU:-$PROJE_DIZINI/reports}"
 GUNLUK_DOSYASI="${ISLEM_LOGU:-$PROJE_DIZINI/logs/islem.log}"
 LIMIT="${LISTE_LIMITI:-5}"
+VARSAYILAN_CRON="${CRON_ZAMANI:-0 * * * *}"
+
+# Crontab satirlarini ayirt etmek icin kullanilan etiket
+CRON_ETIKETI="# log_analiz_araci"
+BETIK_YOLU="$BETIK_DIZINI/$(basename "${BASH_SOURCE[0]}")"
 
 declare -a BULUNAN_LOGLAR=()
 BASARISIZ_DESEN='(Failed password|Invalid user|authentication failure|FAILED LOGIN|incorrect password)'
@@ -269,6 +274,113 @@ analiz_ozeti_yazdir() {
     gunluk_yaz "BILGI" "Analiz tamamlandi. Satir: $toplam_satir, Basarisiz giris: $basarisiz_adet"
 }
 
+rapor_dosyasi_olustur() {
+    local kaynak="$1"
+    local suzulmus_dosya="$2"
+    local baslangic="$3"
+    local bitis="$4"
+    local anahtar="$5"
+    local zaman_damgasi
+    local rapor_yolu
+
+    if ! mkdir -p "$RAPOR_DIZINI" 2>> "$GUNLUK_DOSYASI"; then
+        echo "Hata: Rapor klasoru olusturulamadi -> $RAPOR_DIZINI" >&2
+        return 1
+    fi
+
+    zaman_damgasi="$(date '+%Y%m%d_%H%M%S')"
+    rapor_yolu="$RAPOR_DIZINI/rapor_${zaman_damgasi}.txt"
+
+    if ! analiz_ozeti_yazdir "$kaynak" "$suzulmus_dosya" "$baslangic" "$bitis" "$anahtar" > "$rapor_yolu" 2>> "$GUNLUK_DOSYASI"; then
+        echo "Hata: Rapor dosyasina yazilamadi -> $rapor_yolu" >&2
+        gunluk_yaz "HATA" "Rapor yazilamadi: $rapor_yolu"
+        return 1
+    fi
+
+    gunluk_yaz "BILGI" "Rapor olusturuldu: $rapor_yolu"
+    echo "$rapor_yolu"
+}
+
+cron_durumu() {
+    local mevcut_cron
+    if ! command -v crontab >/dev/null 2>&1; then
+        echo "Hata: crontab komutu bulunamadi." >&2
+        return 1
+    fi
+
+    mevcut_cron="$(crontab -l 2>/dev/null || true)"
+    if printf '%s\n' "$mevcut_cron" | grep -qF -- "$CRON_ETIKETI"; then
+        echo "Cron gorevi aktif:"
+        printf '%s\n' "$mevcut_cron" | grep -F -- "$CRON_ETIKETI"
+        return 0
+    else
+        echo "Aktif bir cron gorevi bulunamadi."
+        return 1
+    fi
+}
+
+cron_ekle() {
+    local zaman="${1:-$VARSAYILAN_CRON}"
+    local -a parcalar=()
+    local mevcut_cron
+    local temiz_cron
+    local yeni_satir
+
+    if ! command -v crontab >/dev/null 2>&1; then
+        echo "Hata: crontab komutu bulunamadi." >&2
+        gunluk_yaz "HATA" "crontab komutu eksik"
+        return 1
+    fi
+
+    # 5 alanli cron zaman ifadesini kontrol eder
+    read -r -a parcalar <<< "$zaman"
+    if [ "${#parcalar[@]}" -ne 5 ]; then
+        echo "Hata: Gecersiz cron zamani -> $zaman (Ornek: 0 * * * *)" >&2
+        gunluk_yaz "HATA" "Gecersiz cron zamani: $zaman"
+        return 1
+    fi
+
+    mevcut_cron="$(crontab -l 2>/dev/null || true)"
+    temiz_cron="$(printf '%s\n' "$mevcut_cron" | grep -vF -- "$CRON_ETIKETI" || true)"
+    yeni_satir="$zaman $BETIK_YOLU --rapor >/dev/null 2>&1 $CRON_ETIKETI"
+
+    if [ -n "$temiz_cron" ]; then
+        printf '%s\n%s\n' "$temiz_cron" "$yeni_satir" | crontab - 2>> "$GUNLUK_DOSYASI" || return 1
+    else
+        printf '%s\n' "$yeni_satir" | crontab - 2>> "$GUNLUK_DOSYASI" || return 1
+    fi
+
+    gunluk_yaz "BILGI" "Cron gorevi eklendi: $zaman"
+    echo "Cron gorevi eklendi ($zaman)."
+}
+
+cron_kaldir() {
+    local mevcut_cron
+    local kalan_cron
+
+    if ! command -v crontab >/dev/null 2>&1; then
+        echo "Hata: crontab komutu bulunamadi." >&2
+        gunluk_yaz "HATA" "crontab komutu eksik"
+        return 1
+    fi
+
+    mevcut_cron="$(crontab -l 2>/dev/null || true)"
+    if ! printf '%s\n' "$mevcut_cron" | grep -qF -- "$CRON_ETIKETI"; then
+        echo "Kaldirilacak cron gorevi bulunamadi."
+        return 0
+    fi
+
+    kalan_cron="$(printf '%s\n' "$mevcut_cron" | grep -vF -- "$CRON_ETIKETI" || true)"
+    if [ -z "$kalan_cron" ]; then
+        crontab -r 2>> "$GUNLUK_DOSYASI" || true
+    else
+        printf '%s\n' "$kalan_cron" | crontab - 2>> "$GUNLUK_DOSYASI" || return 1
+    fi
+
+    gunluk_yaz "BILGI" "Cron gorevi kaldirildi."
+    echo "Cron gorevi kaldirildi."
+}
+
 # Arayuzler eklenene kadar varsayilan log uzerinde temel calistirma
 if ! bagimlilik_kontrol || ! ortam_kontrol "$LOG_DOSYASI"; then
     exit 1
@@ -278,5 +390,12 @@ SUZULMUS_TEST="$(mktemp)"
 trap 'rm -f "$SUZULMUS_TEST"' EXIT
 
 if log_suz "$LOG_DOSYASI" "" "" "" "$SUZULMUS_TEST"; then
-    analiz_ozeti_yazdir "$LOG_DOSYASI" "$SUZULMUS_TEST" "" "" ""
+    OLUSAN_RAPOR="$(rapor_dosyasi_olustur "$LOG_DOSYASI" "$SUZULMUS_TEST" "" "" "")"
+    echo "Rapor kaydedildi: $OLUSAN_RAPOR"
+    cat "$OLUSAN_RAPOR"
 fi
+
+cron_ekle
+cron_durumu || true
+cron_kaldir
+cron_durumu || true

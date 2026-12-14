@@ -18,8 +18,8 @@ RAPOR_DIZINI="${RAPOR_KLASORU:-$PROJE_DIZINI/reports}"
 GUNLUK_DOSYASI="${ISLEM_LOGU:-$PROJE_DIZINI/logs/islem.log}"
 LIMIT="${LISTE_LIMITI:-5}"
 
-# /var/log altinda bulunan analiz edilebilir dosyalari tutan dizi
 declare -a BULUNAN_LOGLAR=()
+BASARISIZ_DESEN='(Failed password|Invalid user|authentication failure|FAILED LOGIN|incorrect password)'
 
 # Yapilan islemleri ve hatalari saat-dakika-saniye bilgisiyle islem.log dosyasina yazar
 gunluk_yaz() {
@@ -33,7 +33,7 @@ gunluk_yaz() {
 # Analiz sirasinda kullanacagimiz temel komutlarin sistemde kurulu olup olmadigina bakar
 bagimlilik_kontrol() {
     local arac
-    for arac in awk grep sort uniq head date mkdir find mktemp; do
+    for arac in awk grep sort uniq head date mkdir find mktemp sed wc tr; do
         if ! command -v "$arac" >/dev/null 2>&1; then
             echo "Hata: Gerekli arac bulunamadi -> $arac" >&2
             gunluk_yaz "HATA" "Eksik bagimlilik: $arac"
@@ -70,19 +70,14 @@ ortam_kontrol() {
     gunluk_yaz "BILGI" "Ortam kontrolu tamamlandi. Kaynak: $hedef_log"
 }
 
-# YYYY-AA-GG formatindaki tarih girdisinin gercek bir takvim tarihi olup olmadigini kontrol eder
 tarih_gecerli_mi() {
     local tarih="$1"
     if [[ ! "$tarih" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
         return 1
     fi
-    if ! date -d "$tarih" >/dev/null 2>&1; then
-        return 1
-    fi
-    return 0
+    date -d "$tarih" >/dev/null 2>&1
 }
 
-# /var/log altindaki arsivlenmemis metin log dosyalarini BULUNAN_LOGLAR dizisine ekler
 log_dosyalarini_tara() {
     local klasor="${1:-$KAYNAK_KLASOR}"
     local dosya
@@ -94,20 +89,19 @@ log_dosyalarini_tara() {
         return 1
     fi
 
-    while IFS= read -r -d '' dosya; do
+    while IFS= read -r dosya; do
         if [ -r "$dosya" ] && [ -s "$dosya" ]; then
             BULUNAN_LOGLAR+=("$dosya")
         fi
     done < <(
         find "$klasor" -maxdepth 2 -type f \
             \( -name "*.log" -o -name "syslog" -o -name "messages" -o -name "auth.log" \) \
-            ! -name "*.gz" ! -name "*.xz" -print0 2>> "$GUNLUK_DOSYASI" | sort -z
+            ! -name "*.gz" ! -name "*.xz" 2>> "$GUNLUK_DOSYASI" | sort
     )
 
     gunluk_yaz "BILGI" "$klasor altinda ${#BULUNAN_LOGLAR[@]} adet okunabilir log bulundu."
 }
 
-# Verilen log dosyasini tarih araligi ve anahtar kelimeye gore suzer, sonucu cikti dosyasina yazar
 log_suz() {
     local kaynak="$1"
     local baslangic="$2"
@@ -144,7 +138,7 @@ log_suz() {
     gecici_dosya="$(mktemp)" || return 1
     mevcut_yil="$(date '+%Y')"
 
-    # Hem ISO (2026-12-11T...) hem klasik syslog (Dec 11 ...) tarih formatini suzer
+    # Hem ISO (2026-12-11T...) hem de klasik syslog (Dec 11 ...) tarihlerini yakalar
     if [ -n "$baslangic" ] || [ -n "$bitis" ]; then
         awk -v bas="$baslangic" -v bit="$bitis" -v yil="$mevcut_yil" '
             BEGIN {
@@ -170,12 +164,12 @@ log_suz() {
     fi
 
     if [ -n "$anahtar" ]; then
-        if ! grep -iF -- "$anahtar" "$gecici_dosya" > "$cikti_dosyasi"; then
-            # Eslesme olmadiginda grep 1 dondurur; bos cikti uretip akisi devam ettiririz
+        if ! grep -iF -- "$anahtar" "$gecici_dosya" > "$cikti_dosya"; then
+            # Eslesme olmadiginda grep 1 dondurdugu icin bos cikti olusturulur
             : > "$cikti_dosya"
         fi
     else
-        mv "$gecici_dosya" "$cikti_dosyasi"
+        mv "$gecici_dosya" "$cikti_dosya"
         gecici_dosya=""
     fi
 
@@ -183,17 +177,106 @@ log_suz() {
     gunluk_yaz "BILGI" "Log suzme tamamlandi. Kaynak: $kaynak, Bas: ${baslangic:-yok}, Bit: ${bitis:-yok}, Kelime: ${anahtar:-yok}"
 }
 
-# Commit 3 asamasinda fonksiyonlari dogrulamak icin gecici calistirma blogu
+basarisiz_giris_sayisi() {
+    local dosya="$1"
+    local adet
+    adet="$(grep -icE "$BASARISIZ_DESEN" "$dosya" 2>/dev/null || true)"
+    echo "${adet:-0}"
+}
+
+en_cok_deneyen_ipler() {
+    local dosya="$1"
+    local sonuc
+    local adet
+    local ip
+
+    sonuc="$(
+        grep -iE "$BASARISIZ_DESEN" "$dosya" 2>/dev/null \
+            | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
+            | sort \
+            | uniq -c \
+            | sort -nr \
+            | head -n "$LIMIT"
+    )"
+
+    if [ -z "$sonuc" ]; then
+        echo "  Kayit bulunamadi"
+        return 0
+    fi
+
+    while read -r adet ip; do
+        echo "  $ip -> $adet deneme"
+    done <<< "$sonuc"
+}
+
+# Hata satirlarinin basindaki tarih, host ve PID kisimlarini atip en cok tekrar edenleri bulur
+en_sik_hatalar() {
+    local dosya="$1"
+    local sonuc
+    local adet
+    local mesaj
+
+    sonuc="$(
+        grep -iE '(error|fail|failed|critical|fatal|denied|unable|refused|cannot)' "$dosya" 2>/dev/null \
+            | sed -E \
+                -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[^ ]+ [^ ]+ //' \
+                -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} //' \
+                -e 's/^[A-Z][a-z]{2} +[0-9]+ [0-9:]{8} [^ ]+ //' \
+                -e 's/\[[0-9]+\]/[PID]/g' \
+                -e 's/[[:space:]]+$//' \
+            | sort \
+            | uniq -c \
+            | sort -nr \
+            | head -n "$LIMIT"
+    )"
+
+    if [ -z "$sonuc" ]; then
+        echo "  Hata mesaji bulunamadi"
+        return 0
+    fi
+
+    while read -r adet mesaj; do
+        echo "  [$adet kez] $mesaj"
+    done <<< "$sonuc"
+}
+
+analiz_ozeti_yazdir() {
+    local kaynak="$1"
+    local suzulmus_dosya="$2"
+    local baslangic="$3"
+    local bitis="$4"
+    local anahtar="$5"
+    local toplam_satir
+    local basarisiz_adet
+
+    toplam_satir="$(wc -l < "$suzulmus_dosya" | tr -d ' ')"
+    basarisiz_adet="$(basarisiz_giris_sayisi "$suzulmus_dosya")"
+
+    echo "--- Log Analiz Raporu ---"
+    echo "Dosya            : $kaynak"
+    echo "Tarih Filtresi   : ${baslangic:-Tumu} - ${bitis:-Tumu}"
+    echo "Kelime Filtresi  : ${anahtar:-Yok}"
+    echo "Toplam Satir     : $toplam_satir"
+    echo "Basarisiz Giris  : $basarisiz_adet"
+    echo ""
+    echo "En Cok Deneme Yapan IPler (Ilk $LIMIT):"
+    en_cok_deneyen_ipler "$suzulmus_dosya"
+    echo ""
+    echo "En Sik Gorulen Hatalar (Ilk $LIMIT):"
+    en_sik_hatalar "$suzulmus_dosya"
+    echo "-------------------------"
+
+    gunluk_yaz "BILGI" "Analiz tamamlandi. Satir: $toplam_satir, Basarisiz giris: $basarisiz_adet"
+}
+
+# Arayuzler eklenene kadar varsayilan log uzerinde temel calistirma
 if ! bagimlilik_kontrol || ! ortam_kontrol "$LOG_DOSYASI"; then
     exit 1
 fi
-
-log_dosyalarini_tara "$KAYNAK_KLASOR"
-echo "Okunabilir log sayisi: ${#BULUNAN_LOGLAR[@]}"
 
 SUZULMUS_TEST="$(mktemp)"
 trap 'rm -f "$SUZULMUS_TEST"' EXIT
 
 if log_suz "$LOG_DOSYASI" "" "" "" "$SUZULMUS_TEST"; then
-    echo "Secili log ($LOG_DOSYASI) satir sayisi: $(wc -l < "$SUZULMUS_TEST")"
+    analiz_ozeti_yazdir "$LOG_DOSYASI" "$SUZULMUS_TEST" "" "" ""
 fi

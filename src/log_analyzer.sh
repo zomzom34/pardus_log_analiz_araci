@@ -22,6 +22,7 @@ VARSAYILAN_CRON="${CRON_ZAMANI:-0 * * * *}"
 # Crontab satirlarini ayirt etmek icin kullanilan etiket
 CRON_ETIKETI="# log_analiz_araci"
 BETIK_YOLU="$BETIK_DIZINI/$(basename "${BASH_SOURCE[0]}")"
+SON_RAPOR_YOLU=""
 
 declare -a BULUNAN_LOGLAR=()
 BASARISIZ_DESEN='(Failed password|Invalid user|authentication failure|FAILED LOGIN|incorrect password)'
@@ -381,21 +382,203 @@ cron_kaldir() {
     echo "Cron gorevi kaldirildi."
 }
 
-# Arayuzler eklenene kadar varsayilan log uzerinde temel calistirma
-if ! bagimlilik_kontrol || ! ortam_kontrol "$LOG_DOSYASI"; then
-    exit 1
-fi
+# CLI, TUI ve GUI tarafindan ortak kullanilan analiz akisi
+analiz_akisi_calistir() {
+    local hedef_log="$1"
+    local baslangic="$2"
+    local bitis="$3"
+    local anahtar="$4"
+    local rapor_kaydet="$5"
+    local suzulen
 
-SUZULMUS_TEST="$(mktemp)"
-trap 'rm -f "$SUZULMUS_TEST"' EXIT
+    SON_RAPOR_YOLU=""
+    ortam_kontrol "$hedef_log" || return 1
 
-if log_suz "$LOG_DOSYASI" "" "" "" "$SUZULMUS_TEST"; then
-    OLUSAN_RAPOR="$(rapor_dosyasi_olustur "$LOG_DOSYASI" "$SUZULMUS_TEST" "" "" "")"
-    echo "Rapor kaydedildi: $OLUSAN_RAPOR"
-    cat "$OLUSAN_RAPOR"
-fi
+    suzulen="$(mktemp)" || return 1
+    if ! log_suz "$hedef_log" "$baslangic" "$bitis" "$anahtar" "$suzulen"; then
+        rm -f "$suzulen"
+        return 1
+    fi
 
-cron_ekle
-cron_durumu || true
-cron_kaldir
-cron_durumu || true
+    if [ "$rapor_kaydet" -eq 1 ]; then
+        SON_RAPOR_YOLU="$(rapor_dosyasi_olustur "$hedef_log" "$suzulen" "$baslangic" "$bitis" "$anahtar")" || {
+            rm -f "$suzulen"
+            return 1
+        }
+        cat "$SON_RAPOR_YOLU"
+        echo "Rapor kaydedildi: $SON_RAPOR_YOLU"
+    else
+        analiz_ozeti_yazdir "$hedef_log" "$suzulen" "$baslangic" "$bitis" "$anahtar"
+    fi
+
+    rm -f "$suzulen"
+}
+
+kullanim_goster() {
+    echo "Kullanim: $0 [SECENEKLER]"
+    echo ""
+    echo "Calisma Kipleri:"
+    echo "  --cli                       Komut satiri kipinde calistirir (varsayilan)"
+    echo "  --tui                       Terminal arayuzunu (whiptail) acar"
+    echo "  --gui                       Grafik arayuzu (zenity) acar"
+    echo ""
+    echo "Analiz Secenekleri:"
+    echo "  -l, --log <dosya>           Analiz edilecek log dosyasi"
+    echo "  -b, --baslangic <YYYY-AA-GG> Baslangic tarihi filtresi"
+    echo "  -s, --bitis <YYYY-AA-GG>    Bitis tarihi filtresi"
+    echo "  -k, --kelime <ifade>        Anahtar kelime filtresi"
+    echo "  -r, --rapor                 Ozeti reports klasorune dosya olarak kaydeder"
+    echo "      --liste                 Okunabilir log dosyalarini listeler"
+    echo ""
+    echo "Zamanlama ve Yardim:"
+    echo "      --cron-ekle [zaman]     Otomatik rapor gorevini crontab'a ekler"
+    echo "      --cron-kaldir           Kayitli cron gorevini kaldirir"
+    echo "      --cron-durum            Aktif cron gorevini gosterir"
+    echo "  -h, --yardim                Bu yardim metnini gosterir"
+}
+
+tui_baslat() {
+    echo "Bilgi: TUI arayuzu bir sonraki asamada eklenecek." >&2
+    return 1
+}
+
+gui_baslat() {
+    echo "Bilgi: GUI arayuzu bir sonraki asamada eklenecek." >&2
+    return 1
+}
+
+# Komut satiri parametrelerini ayirir ve secilen kipi calistirir
+main() {
+    local kip="cli"
+    local islem="analiz"
+    local hedef_log="$LOG_DOSYASI"
+    local baslangic=""
+    local bitis=""
+    local anahtar=""
+    local rapor_kaydet=0
+    local cron_zaman=""
+    local log_oge
+
+    bagimlilik_kontrol || return 1
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --cli)
+                kip="cli"
+                shift
+                ;;
+            --tui)
+                kip="tui"
+                shift
+                ;;
+            --gui)
+                kip="gui"
+                shift
+                ;;
+            -l|--log)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "Hata: $1 parametresi icin dosya yolu girilmedi." >&2
+                    return 1
+                fi
+                hedef_log="$2"
+                shift 2
+                ;;
+            -b|--baslangic)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "Hata: $1 parametresi icin tarih girilmedi." >&2
+                    return 1
+                fi
+                baslangic="$2"
+                shift 2
+                ;;
+            -s|--bitis)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "Hata: $1 parametresi icin tarih girilmedi." >&2
+                    return 1
+                fi
+                bitis="$2"
+                shift 2
+                ;;
+            -k|--kelime)
+                if [ $# -lt 2 ] || [ -z "$2" ]; then
+                    echo "Hata: $1 parametresi icin anahtar kelime girilmedi." >&2
+                    return 1
+                fi
+                anahtar="$2"
+                shift 2
+                ;;
+            -r|--rapor)
+                rapor_kaydet=1
+                shift
+                ;;
+            --liste)
+                islem="liste"
+                shift
+                ;;
+            --cron-ekle)
+                islem="cron_ekle"
+                # --cron-ekle tek basina verilirse varsayilan zaman ayari kullanilir
+                if [ $# -ge 2 ] && [[ "$2" != -* ]]; then
+                    cron_zaman="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --cron-kaldir)
+                islem="cron_kaldir"
+                shift
+                ;;
+            --cron-durum)
+                islem="cron_durum"
+                shift
+                ;;
+            -h|--yardim)
+                kullanim_goster
+                return 0
+                ;;
+            *)
+                echo "Hata: Bilinmeyen parametre -> $1" >&2
+                kullanim_goster >&2
+                return 1
+                ;;
+        esac
+    done
+
+    case "$kip" in
+        tui)
+            tui_baslat
+            ;;
+        gui)
+            gui_baslat
+            ;;
+        cli)
+            case "$islem" in
+                liste)
+                    log_dosyalarini_tara "$KAYNAK_KLASOR" || return 1
+                    if [ "${#BULUNAN_LOGLAR[@]}" -eq 0 ]; then
+                        echo "Okunabilir log dosyasi bulunamadi."
+                    else
+                        for log_oge in "${BULUNAN_LOGLAR[@]}"; do
+                            echo "$log_oge"
+                        done
+                    fi
+                    ;;
+                cron_ekle)
+                    cron_ekle "$cron_zaman"
+                    ;;
+                cron_kaldir)
+                    cron_kaldir
+                    ;;
+                cron_durum)
+                    cron_durumu
+                    ;;
+                analiz)
+                    analiz_akisi_calistir "$hedef_log" "$baslangic" "$bitis" "$anahtar" "$rapor_kaydet"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+main "$@"

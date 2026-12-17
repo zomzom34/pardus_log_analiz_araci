@@ -39,7 +39,7 @@ gunluk_yaz() {
 # Analiz sirasinda kullanacagimiz temel komutlarin sistemde kurulu olup olmadigina bakar
 bagimlilik_kontrol() {
     local arac
-    for arac in awk grep sort uniq head date mkdir find mktemp sed wc tr; do
+    for arac in awk grep sort uniq head date mkdir find mktemp sed wc tr du stat cut; do
         if ! command -v "$arac" >/dev/null 2>&1; then
             echo "Hata: Gerekli arac bulunamadi -> $arac" >&2
             gunluk_yaz "HATA" "Eksik bagimlilik: $arac"
@@ -170,12 +170,12 @@ log_suz() {
     fi
 
     if [ -n "$anahtar" ]; then
-        if ! grep -iF -- "$anahtar" "$gecici_dosya" > "$cikti_dosya"; then
+        if ! grep -iF -- "$anahtar" "$gecici_dosya" > "$cikti_dosyasi"; then
             # Eslesme olmadiginda grep 1 dondurdugu icin bos cikti olusturulur
-            : > "$cikti_dosya"
+            : > "$cikti_dosyasi"
         fi
     else
-        mv "$gecici_dosya" "$cikti_dosya"
+        mv "$gecici_dosya" "$cikti_dosyasi"
         gecici_dosya=""
     fi
 
@@ -212,6 +212,36 @@ en_cok_deneyen_ipler() {
 
     while read -r adet ip; do
         echo "  $ip -> $adet deneme"
+    done <<< "$sonuc"
+}
+
+# Basarisiz giris satirlarindan hedef alinan kullanici adlarini ayiklar
+en_cok_hedeflenen_kullanicilar() {
+    local dosya="$1"
+    local sonuc
+    local adet
+    local kullanici
+
+    sonuc="$(
+        grep -iE "$BASARISIZ_DESEN" "$dosya" 2>/dev/null \
+            | sed -nE \
+                -e 's/.*Failed password for invalid user ([^ ]+) from .*/\1/p' \
+                -e 's/.*Failed password for ([^ ]+) from .*/\1/p' \
+                -e 's/.*Invalid user ([^ ]+) from .*/\1/p' \
+                -e 's/.*user=([^ ]+).*/\1/p' \
+            | sort \
+            | uniq -c \
+            | sort -nr \
+            | head -n "$LIMIT"
+    )"
+
+    if [ -z "$sonuc" ]; then
+        echo "  Kullanici kaydi bulunamadi"
+        return 0
+    fi
+
+    while read -r adet kullanici; do
+        echo "  $kullanici -> $adet deneme"
     done <<< "$sonuc"
 }
 
@@ -254,12 +284,18 @@ analiz_ozeti_yazdir() {
     local anahtar="$5"
     local toplam_satir
     local basarisiz_adet
+    local dosya_boyutu
+    local son_guncelleme
 
     toplam_satir="$(wc -l < "$suzulmus_dosya" | tr -d ' ')"
     basarisiz_adet="$(basarisiz_giris_sayisi "$suzulmus_dosya")"
+    dosya_boyutu="$(du -h "$kaynak" 2>/dev/null | cut -f1)"
+    son_guncelleme="$(stat -c '%y' "$kaynak" 2>/dev/null | cut -d'.' -f1)"
 
     echo "--- Log Analiz Raporu ---"
     echo "Dosya            : $kaynak"
+    echo "Dosya Boyutu     : ${dosya_boyutu:-Bilinmiyor}"
+    echo "Son Guncelleme   : ${son_guncelleme:-Bilinmiyor}"
     echo "Tarih Filtresi   : ${baslangic:-Tumu} - ${bitis:-Tumu}"
     echo "Kelime Filtresi  : ${anahtar:-Yok}"
     echo "Toplam Satir     : $toplam_satir"
@@ -267,6 +303,9 @@ analiz_ozeti_yazdir() {
     echo ""
     echo "En Cok Deneme Yapan IPler (Ilk $LIMIT):"
     en_cok_deneyen_ipler "$suzulmus_dosya"
+    echo ""
+    echo "En Cok Hedef Alinan Kullanicilar (Ilk $LIMIT):"
+    en_cok_hedeflenen_kullanicilar "$suzulmus_dosya"
     echo ""
     echo "En Sik Gorulen Hatalar (Ilk $LIMIT):"
     en_sik_hatalar "$suzulmus_dosya"

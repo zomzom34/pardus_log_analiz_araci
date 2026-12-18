@@ -24,6 +24,12 @@ CRON_ETIKETI="# log_analiz_araci"
 BETIK_YOLU="$BETIK_DIZINI/$(basename "${BASH_SOURCE[0]}")"
 SON_RAPOR_YOLU=""
 
+# TUI icindeki secili dosya ve filtre durumunu tutar
+TUI_LOG="$LOG_DOSYASI"
+TUI_BASLANGIC=""
+TUI_BITIS=""
+TUI_ANAHTAR=""
+
 declare -a BULUNAN_LOGLAR=()
 BASARISIZ_DESEN='(Failed password|Invalid user|authentication failure|FAILED LOGIN|incorrect password)'
 
@@ -476,9 +482,167 @@ kullanim_goster() {
     echo "  -h, --yardim                Bu yardim metnini gosterir"
 }
 
+tui_log_sec() {
+    local -a secenekler=("0" "Elle dosya yolu gir")
+    local secim
+    local girilen
+    local i
+
+    log_dosyalarini_tara "$KAYNAK_KLASOR" >/dev/null 2>&1 || true
+    for ((i = 0; i < ${#BULUNAN_LOGLAR[@]}; i++)); do
+        secenekler+=("$((i + 1))" "${BULUNAN_LOGLAR[$i]}")
+    done
+
+    # whiptail secimi stderr'e yazdigi icin yonlendirme yapilir
+    if ! secim="$(whiptail --title "Log Secimi" --menu "Analiz edilecek log dosyasini secin:" 20 76 10 "${secenekler[@]}" 3>&1 1>&2 2>&3)"; then
+        return 0
+    fi
+
+    if [ "$secim" = "0" ]; then
+        if ! girilen="$(whiptail --title "Dosya Yolu" --inputbox "Log dosya yolunu yazin:" 10 68 "$TUI_LOG" 3>&1 1>&2 2>&3)"; then
+            return 0
+        fi
+    else
+        girilen="${BULUNAN_LOGLAR[$((secim - 1))]}"
+    fi
+
+    if [ ! -r "$girilen" ]; then
+        whiptail --title "Hata" --msgbox "Dosya bulunamadi veya okuma izni yok:\n$girilen" 10 68
+        return 0
+    fi
+
+    TUI_LOG="$girilen"
+}
+
+tui_tarih_ayarla() {
+    local yeni_bas
+    local yeni_bit
+
+    if ! yeni_bas="$(whiptail --title "Baslangic Tarihi" --inputbox "Baslangic tarihi (YYYY-AA-GG, bos = tumu):" 10 65 "$TUI_BASLANGIC" 3>&1 1>&2 2>&3)"; then
+        return 0
+    fi
+    if [ -n "$yeni_bas" ] && ! tarih_gecerli_mi "$yeni_bas"; then
+        whiptail --title "Hata" --msgbox "Gecersiz tarih bicimi: $yeni_bas\nBeklenen: YYYY-AA-GG" 10 60
+        return 0
+    fi
+
+    if ! yeni_bit="$(whiptail --title "Bitis Tarihi" --inputbox "Bitis tarihi (YYYY-AA-GG, bos = tumu):" 10 65 "$TUI_BITIS" 3>&1 1>&2 2>&3)"; then
+        return 0
+    fi
+    if [ -n "$yeni_bit" ] && ! tarih_gecerli_mi "$yeni_bit"; then
+        whiptail --title "Hata" --msgbox "Gecersiz tarih bicimi: $yeni_bit\nBeklenen: YYYY-AA-GG" 10 60
+        return 0
+    fi
+
+    if [ -n "$yeni_bas" ] && [ -n "$yeni_bit" ] && [[ "$yeni_bas" > "$yeni_bit" ]]; then
+        whiptail --title "Hata" --msgbox "Baslangic tarihi bitis tarihinden buyuk olamaz." 10 60
+        return 0
+    fi
+
+    TUI_BASLANGIC="$yeni_bas"
+    TUI_BITIS="$yeni_bit"
+}
+
+tui_cron_yonet() {
+    local secim
+    local zaman
+    local sonuc
+
+    while true; do
+        if ! secim="$(whiptail --title "Cron Zamanlama" --menu "Yapmak istediginiz islemi secin:" 15 65 4 \
+            "1" "Cron gorevi ekle ($VARSAYILAN_CRON)" \
+            "2" "Kayitli cron gorevini kaldir" \
+            "3" "Cron durumunu goster" \
+            "4" "Ana menuye don" 3>&1 1>&2 2>&3)"; then
+            break
+        fi
+
+        case "$secim" in
+            1)
+                if zaman="$(whiptail --title "Cron Zamani" --inputbox "5 alanli cron zamani girin:" 10 60 "$VARSAYILAN_CRON" 3>&1 1>&2 2>&3)"; then
+                    sonuc="$(cron_ekle "$zaman" 2>&1)"
+                    whiptail --title "Cron Bilgisi" --msgbox "$sonuc" 10 65
+                fi
+                ;;
+            2)
+                sonuc="$(cron_kaldir 2>&1)"
+                whiptail --title "Cron Bilgisi" --msgbox "$sonuc" 10 65
+                ;;
+            3)
+                sonuc="$(cron_durumu 2>&1 || true)"
+                whiptail --title "Cron Durumu" --msgbox "$sonuc" 12 75
+                ;;
+            4)
+                break
+                ;;
+        esac
+    done
+}
+
 tui_baslat() {
-    echo "Bilgi: TUI arayuzu bir sonraki asamada eklenecek." >&2
-    return 1
+    local secim
+    local yeni_kelime
+    local gecici_cikti
+    local ozet_bilgi
+
+    if ! command -v whiptail >/dev/null 2>&1; then
+        echo "Hata: whiptail kurulu degil. Kurulum: sudo apt install whiptail" >&2
+        gunluk_yaz "HATA" "TUI baslatilamadi: whiptail yok"
+        return 1
+    fi
+
+    while true; do
+        ozet_bilgi="Dosya: $TUI_LOG\nTarih: ${TUI_BASLANGIC:-Tumu} - ${TUI_BITIS:-Tumu} | Kelime: ${TUI_ANAHTAR:-Yok}"
+
+        if ! secim="$(whiptail --title "Pardus Log Analiz Araci (TUI)" --menu "$ozet_bilgi" 21 76 7 \
+            "1" "Log dosyasi sec" \
+            "2" "Tarih araligi gir" \
+            "3" "Anahtar kelime gir" \
+            "4" "Analizi calistir" \
+            "5" "Analiz yap ve rapor kaydet" \
+            "6" "Cron zamanlama islemleri" \
+            "7" "Cikis" 3>&1 1>&2 2>&3)"; then
+            break
+        fi
+
+        case "$secim" in
+            1)
+                tui_log_sec
+                ;;
+            2)
+                tui_tarih_ayarla
+                ;;
+            3)
+                if yeni_kelime="$(whiptail --title "Anahtar Kelime" --inputbox "Suzulecek kelime (bos = filtre yok):" 10 65 "$TUI_ANAHTAR" 3>&1 1>&2 2>&3)"; then
+                    TUI_ANAHTAR="$yeni_kelime"
+                fi
+                ;;
+            4)
+                gecici_cikti="$(mktemp)" || continue
+                if analiz_akisi_calistir "$TUI_LOG" "$TUI_BASLANGIC" "$TUI_BITIS" "$TUI_ANAHTAR" 0 > "$gecici_cikti" 2>&1; then
+                    whiptail --title "Analiz Sonucu" --scrolltext --textbox "$gecici_cikti" 22 76
+                else
+                    whiptail --title "Hata" --msgbox "$(cat "$gecici_cikti")" 12 70
+                fi
+                rm -f "$gecici_cikti"
+                ;;
+            5)
+                gecici_cikti="$(mktemp)" || continue
+                if analiz_akisi_calistir "$TUI_LOG" "$TUI_BASLANGIC" "$TUI_BITIS" "$TUI_ANAHTAR" 1 > "$gecici_cikti" 2>&1; then
+                    whiptail --title "Kaydedilen Rapor" --scrolltext --textbox "$SON_RAPOR_YOLU" 22 76
+                else
+                    whiptail --title "Hata" --msgbox "$(cat "$gecici_cikti")" 12 70
+                fi
+                rm -f "$gecici_cikti"
+                ;;
+            6)
+                tui_cron_yonet
+                ;;
+            7)
+                break
+                ;;
+        esac
+    done
 }
 
 gui_baslat() {

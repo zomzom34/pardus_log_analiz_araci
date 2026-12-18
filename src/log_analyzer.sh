@@ -30,6 +30,13 @@ TUI_BASLANGIC=""
 TUI_BITIS=""
 TUI_ANAHTAR=""
 
+# GUI icindeki secili dosya ve filtre durumunu tutar
+GUI_LOG="$LOG_DOSYASI"
+GUI_BASLANGIC=""
+GUI_BITIS=""
+GUI_ANAHTAR=""
+GUI_KAYDET="FALSE"
+
 declare -a BULUNAN_LOGLAR=()
 BASARISIZ_DESEN='(Failed password|Invalid user|authentication failure|FAILED LOGIN|incorrect password)'
 
@@ -178,7 +185,7 @@ log_suz() {
     if [ -n "$anahtar" ]; then
         if ! grep -iF -- "$anahtar" "$gecici_dosya" > "$cikti_dosyasi"; then
             # Eslesme olmadiginda grep 1 dondurdugu icin bos cikti olusturulur
-            : > "$cikti_dosyasi"
+            : > "$cikti_dosya"
         fi
     else
         mv "$gecici_dosya" "$cikti_dosyasi"
@@ -465,7 +472,7 @@ kullanim_goster() {
     echo "Calisma Kipleri:"
     echo "  --cli                       Komut satiri kipinde calistirir (varsayilan)"
     echo "  --tui                       Terminal arayuzunu (whiptail) acar"
-    echo "  --gui                       Grafik arayuzu (zenity) acar"
+    echo "  --gui                       Grafik arayuzu (yad) acar"
     echo ""
     echo "Analiz Secenekleri:"
     echo "  -l, --log <dosya>           Analiz edilecek log dosyasi"
@@ -645,9 +652,131 @@ tui_baslat() {
     done
 }
 
+gui_cron_yonet() {
+    local cikti
+    local ret
+    local zaman
+    local sonuc
+
+    while true; do
+        # Cift cikis kodlari form degerini dondurur, tek kodlar pencereyi kapatir
+        cikti="$(yad --form --center --width=460 \
+            --title="Cron Zamanlama Yonetimi" \
+            --text="Otomatik rapor gorevini buradan yonetebilirsiniz:" \
+            --separator="|" \
+            --field="Cron Zamani (5 alan)" "$VARSAYILAN_CRON" \
+            --button="Gorevi Ekle:0" \
+            --button="Gorevi Kaldir:2" \
+            --button="Durumu Gor:4" \
+            --button="Geri Don:1" 2>/dev/null)"
+        ret=$?
+
+        IFS='|' read -r zaman _ <<< "$cikti"
+
+        case "$ret" in
+            0)
+                if sonuc="$(cron_ekle "$zaman" 2>&1)"; then
+                    yad --info --no-markup --center --width=420 --title="Cron Bilgisi" --text="$sonuc" --button="Tamam:0" 2>/dev/null
+                else
+                    yad --error --no-markup --center --width=420 --title="Hata" --text="$sonuc" --button="Tamam:0" 2>/dev/null
+                fi
+                ;;
+            2)
+                if sonuc="$(cron_kaldir 2>&1)"; then
+                    yad --info --no-markup --center --width=420 --title="Cron Bilgisi" --text="$sonuc" --button="Tamam:0" 2>/dev/null
+                else
+                    yad --error --no-markup --center --width=420 --title="Hata" --text="$sonuc" --button="Tamam:0" 2>/dev/null
+                fi
+                ;;
+            4)
+                sonuc="$(cron_durumu 2>&1 || true)"
+                yad --info --no-markup --center --width=540 --title="Cron Durumu" --text="$sonuc" --button="Tamam:0" 2>/dev/null
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+}
+
 gui_baslat() {
-    echo "Bilgi: GUI arayuzu bir sonraki asamada eklenecek." >&2
-    return 1
+    local cikti
+    local ret
+    local yeni_log
+    local yeni_bas
+    local yeni_bit
+    local yeni_anahtar
+    local yeni_kaydet
+    local rapor_bayrak
+    local gecici_cikti
+    local hedef_gosterim
+
+    if ! command -v yad >/dev/null 2>&1; then
+        echo "Hata: yad kurulu degil. Kurulum: sudo apt install yad" >&2
+        gunluk_yaz "HATA" "GUI baslatilamadi: yad yok"
+        return 1
+    fi
+
+    if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        echo "Hata: Grafik ekran ortami bulunamadi (DISPLAY/WAYLAND_DISPLAY yok)." >&2
+        gunluk_yaz "HATA" "GUI baslatilamadi: grafik ortam yok"
+        return 1
+    fi
+
+    while true; do
+        cikti="$(yad --form --center --width=560 \
+            --title="Pardus Log Analiz Araci" \
+            --text="Analiz seceneklerini belirleyip asagidan islem secin:" \
+            --date-format="%Y-%m-%d" \
+            --separator="|" \
+            --field="Log Dosyasi:FL" "$GUI_LOG" \
+            --field="Baslangic Tarihi (YYYY-AA-GG):DT" "$GUI_BASLANGIC" \
+            --field="Bitis Tarihi (YYYY-AA-GG):DT" "$GUI_BITIS" \
+            --field="Anahtar Kelime" "$GUI_ANAHTAR" \
+            --field="Raporu dosyaya kaydet:CHK" "$GUI_KAYDET" \
+            --button="Analiz Et:0" \
+            --button="Cron Yonetimi:2" \
+            --button="Cikis:1" 2>/dev/null)"
+        ret=$?
+
+        if [ "$ret" -eq 1 ] || [ "$ret" -eq 252 ]; then
+            break
+        fi
+
+        IFS='|' read -r yeni_log yeni_bas yeni_bit yeni_anahtar yeni_kaydet _ <<< "$cikti"
+        GUI_LOG="$yeni_log"
+        GUI_BASLANGIC="$yeni_bas"
+        GUI_BITIS="$yeni_bit"
+        GUI_ANAHTAR="$yeni_anahtar"
+        GUI_KAYDET="$yeni_kaydet"
+
+        if [ "$ret" -eq 2 ]; then
+            gui_cron_yonet
+            continue
+        fi
+
+        rapor_bayrak=0
+        [ "$GUI_KAYDET" = "TRUE" ] && rapor_bayrak=1
+
+        gecici_cikti="$(mktemp)" || continue
+        if analiz_akisi_calistir "$GUI_LOG" "$GUI_BASLANGIC" "$GUI_BITIS" "$GUI_ANAHTAR" "$rapor_bayrak" > "$gecici_cikti" 2>&1; then
+            if [ "$rapor_bayrak" -eq 1 ]; then
+                hedef_gosterim="$SON_RAPOR_YOLU"
+                yad --text-info --center --width=700 --height=520 \
+                    --title="Kaydedilen Rapor ($SON_RAPOR_YOLU)" \
+                    --fontname="Monospace 10" \
+                    --button="Kapat:0" < "$hedef_gosterim" 2>/dev/null
+            else
+                yad --text-info --center --width=700 --height=520 \
+                    --title="Analiz Sonucu" \
+                    --fontname="Monospace 10" \
+                    --button="Kapat:0" < "$gecici_cikti" 2>/dev/null
+            fi
+        else
+            yad --error --no-markup --center --width=480 --title="Hata" --text="$(cat "$gecici_cikti")" --button="Tamam:0" 2>/dev/null
+        fi
+        rm -f "$gecici_cikti"
+    done
 }
 
 # Komut satiri parametrelerini ayirir ve secilen kipi calistirir
